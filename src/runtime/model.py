@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Literal, Protocol
 
 import openai
@@ -73,9 +74,10 @@ class ModelResponse(BaseModel):
 
 
 class TransientModelError(Exception):
-    def __init__(self, message="", *, usage=None):
+    def __init__(self, message="", *, usage=None, provider_error=None):
         super().__init__(message)
         self.usage = usage
+        self.provider_error = provider_error
 
 
 class ModelTimeout(TransientModelError):
@@ -85,6 +87,14 @@ class ModelTimeout(TransientModelError):
 class InvalidModelResponse(ValueError):
     def __init__(self, message, *, usage=None):
         super().__init__(message)
+        self.usage = usage
+
+
+class ProviderError(Exception):
+    def __init__(self, error_type: str, provider_error: dict, *, usage=None):
+        super().__init__("provider request failed")
+        self.error_type = error_type
+        self.provider_error = provider_error
         self.usage = usage
 
 
@@ -115,6 +125,51 @@ def _error_usage(exc: Exception) -> dict[str, int] | None:
     except (ValueError, TypeError, AttributeError):
         return None
     return None
+
+
+def _sanitize_provider_text(value: str, secrets: list[str]) -> str:
+    text = value
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if len(secret) >= 4:
+            text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"(?i)https?://[^\s\"']+", "[URL]", text)
+    text = re.sub(r"(?i)\bbearer\s+[^\s,;\"']+", "Bearer [REDACTED]", text)
+    text = re.sub(
+        r"""(?i)["']?\b(authorization|api[_ -]?key|access[_ -]?token|password|secret)"""
+        r"""\b["']?\s*[=:]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)""",
+        r"\1=[REDACTED]",
+        text,
+    )
+    text = re.sub(r"(?i)\bsk-[a-z0-9_-]{4,}", "[REDACTED]", text)
+    return "".join(char if char.isprintable() else " " for char in text)[:512]
+
+
+def _provider_details(exc: openai.APIStatusError, api_key: str) -> dict:
+    secrets = [api_key] if isinstance(api_key, str) else []
+    secrets.extend(
+        value
+        for name, value in os.environ.items()
+        if any(part in name.upper() for part in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+        and value
+    )
+    body = exc.body if isinstance(exc.body, dict) else {}
+    if isinstance(body.get("error"), dict):
+        body = body["error"]
+    message = body.get("message")
+    if not isinstance(message, str):
+        message = exc.body if isinstance(exc.body, str) else exc.message
+    result = {"http_status": exc.status_code}
+    if isinstance(message, str):
+        result["message"] = _sanitize_provider_text(message, secrets)
+    for name in ("code", "param"):
+        value = body.get(name)
+        if value is None:
+            value = getattr(exc, name, None)
+        if isinstance(value, str):
+            safe = _sanitize_provider_text(value, secrets)
+            if re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,128}", safe):
+                result[name] = safe
+    return result
 
 
 class OpenAIModel:
@@ -151,15 +206,22 @@ class OpenAIModel:
         except openai.APITimeoutError as exc:
             raise ModelTimeout(
                 "model request timed out", usage=_error_usage(exc)
-            ) from exc
-        except (
-            openai.APIConnectionError,
-            openai.RateLimitError,
-            openai.InternalServerError,
-        ) as exc:
+            ) from None
+        except openai.APIConnectionError as exc:
             raise TransientModelError(
                 "transient model request failure", usage=_error_usage(exc)
-            ) from exc
+            ) from None
+        except openai.APIStatusError as exc:
+            details = _provider_details(exc, getattr(self.client, "api_key", ""))
+            if isinstance(exc, (openai.RateLimitError, openai.InternalServerError)):
+                raise TransientModelError(
+                    "transient model request failure",
+                    usage=_error_usage(exc),
+                    provider_error=details,
+                ) from None
+            raise ProviderError(
+                type(exc).__name__, details, usage=_error_usage(exc)
+            ) from None
         usage = None
         if response.usage is not None:
             usage = {

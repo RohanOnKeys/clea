@@ -66,6 +66,7 @@ def main():
                 "token_usage": trace.metadata.get("token_usage"),
                 "latency_ms": trace.outcome.latency_ms,
                 "error_type": trace.outcome.error_type,
+                "provider_error": trace.metadata.get("provider_error"),
                 "verification": result.model_dump(mode="json"),
             },
             indent=2,

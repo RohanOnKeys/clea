@@ -42,6 +42,7 @@ class AgentState(TypedDict):
     checkpoints: list
     final: dict | None
     error: str | None
+    provider_error: dict | None
     termination: str | None
     active_ms: float
 
@@ -68,6 +69,7 @@ class _SavedState(BaseModel):
     checkpoints: list[dict[str, JsonValue]]
     final: dict[str, JsonValue] | None
     error: str | None
+    provider_error: dict[str, JsonValue] | None = None
     termination: str | None
     active_ms: float = Field(ge=0)
 
@@ -104,6 +106,7 @@ def _initial(case: Case, config: ExecutionConfig, adapter: ModelAdapter) -> Agen
         "checkpoints": [],
         "final": None,
         "error": None,
+        "provider_error": None,
         "termination": None,
         "active_ms": 0.0,
     }
@@ -184,7 +187,11 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
                         usage[key] = usage.get(key, 0) + value
                 if isinstance(exc, TransientModelError) and attempt < cfg.max_retries:
                     continue
-                update = {"error": type(exc).__name__, "termination": "error"}
+                update = {
+                    "error": getattr(exc, "error_type", type(exc).__name__),
+                    "provider_error": getattr(exc, "provider_error", None),
+                    "termination": "error",
+                }
                 break
             if reported is None:
                 missing += 1
@@ -314,6 +321,8 @@ def _trace(s: AgentState, *, paused: bool = False) -> ExecutionTrace:
     }
     if s["token_usage"]:
         metadata["token_usage"] = dict(s["token_usage"])
+    if s.get("provider_error") is not None:
+        metadata["provider_error"] = deepcopy(s["provider_error"])
     return ExecutionTrace(
         run_id=s["run_id"],
         case_id=s["case_id"],
