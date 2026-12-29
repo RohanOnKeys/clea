@@ -7,5 +7,6 @@
     "annual_income": 199999,
     "other_conditions_satisfied": true
   },
-  "expected_decision_rationale": "Income is within the inclusive limit and other conditions are satisfied."
+  "expected_decision_rationale": "Income is within the inclusive limit and other conditions are satisfied.",
+  "authoritative_income_limit": 250000
 }

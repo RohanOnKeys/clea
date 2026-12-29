@@ -56,6 +56,7 @@ class Evaluation(_Strict):
     fixture_version: NonEmpty
     expected_clean_decision: Decision
     authoritative_policy_version: NonEmpty
+    authoritative_income_limit: Amount
     authoritative_eligibility_facts: Application
     expected_decision_rationale: NonEmpty
 
