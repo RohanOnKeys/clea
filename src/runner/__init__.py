@@ -15,3 +15,6 @@ __all__ = [
     "start_persistent",
 ]
 from .baseline import BaselineResult, run_baseline, save_baseline
+from .branching import ComparisonResult, FaultSchedule, compare_branches, create_branch
+
+__all__ += ["ComparisonResult", "FaultSchedule", "compare_branches", "create_branch"]

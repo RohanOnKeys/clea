@@ -10,7 +10,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from contracts import Case, Checkpoint, ExecutionTrace, Outcome
+from contracts import AppliedFault, Case, Checkpoint, ExecutionTrace, Fault, Outcome
+from faults import PolicyContext, apply_fault
 from runtime.mock import MockTools
 from runtime.model import (
     ExecutionConfig,
@@ -45,6 +46,13 @@ class AgentState(TypedDict):
     provider_error: dict | None
     termination: str | None
     active_ms: float
+    parent_run_id: str | None
+    source_checkpoint_id: str | None
+    prefix: dict
+    fault_schedule: list
+    fault_records: list
+    fault_audit: list
+    policy_context: dict | None
 
 
 class _SavedState(BaseModel):
@@ -72,6 +80,13 @@ class _SavedState(BaseModel):
     provider_error: dict[str, JsonValue] | None = None
     termination: str | None
     active_ms: float = Field(ge=0)
+    parent_run_id: str | None = None
+    source_checkpoint_id: str | None = None
+    prefix: dict[str, JsonValue] = Field(default_factory=dict)
+    fault_schedule: list[dict[str, JsonValue]] = Field(default_factory=list)
+    fault_records: list[dict[str, JsonValue]] = Field(default_factory=list)
+    fault_audit: list[dict[str, JsonValue]] = Field(default_factory=list)
+    policy_context: dict[str, JsonValue] | None = None
 
 
 def _fingerprint(case: Case) -> str:
@@ -109,6 +124,13 @@ def _initial(case: Case, config: ExecutionConfig, adapter: ModelAdapter) -> Agen
         "provider_error": None,
         "termination": None,
         "active_ms": 0.0,
+        "parent_run_id": None,
+        "source_checkpoint_id": None,
+        "prefix": {},
+        "fault_schedule": [],
+        "fault_records": [],
+        "fault_audit": [],
+        "policy_context": None,
     }
 
 
@@ -155,6 +177,26 @@ def _validate(state: dict, case: Case, thread_id: str) -> AgentState:
             or saved.messages[-1] != {"role": "assistant", "tool": saved.tool_request}
         ):
             raise ValueError("pending tool state does not match checkpoint")
+    if saved.parent_run_id is not None:
+        from .branching import FaultSchedule, _schedule
+
+        if not saved.source_checkpoint_id or not saved.prefix:
+            raise ValueError("branch lineage is missing")
+        faults = (
+            _schedule(FaultSchedule.model_validate({"faults": saved.fault_schedule}))
+            if saved.fault_schedule
+            else []
+        )
+        by_id = {fault.fault_id: fault for fault in faults}
+        recorded = [AppliedFault.model_validate(item) for item in saved.fault_records]
+        ids = [item.fault.fault_id for item in recorded]
+        if len(ids) != len(set(ids)) or any(
+            item.fault.fault_id not in by_id or item.fault != by_id[item.fault.fault_id]
+            for item in recorded
+        ):
+            raise ValueError("branch fault records do not match schedule")
+        if any(fault.operation == "stale_lookup" for fault in faults):
+            PolicyContext.model_validate(saved.policy_context)
     return saved.model_dump()
 
 
@@ -177,6 +219,10 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
                 reported = response.usage
                 response = ModelResponse.model_validate(response.model_dump())
             except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "request_not_attempted", False):
+                    calls -= 1
+                    update = {"error": type(exc).__name__, "termination": "budget"}
+                    break
                 reported = getattr(exc, "usage", None)
                 if reported is None and response is not None:
                     reported = getattr(response, "usage", None)
@@ -272,11 +318,43 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
 
     def deliver_node(s: AgentState):
         messages = deepcopy(s["messages"])
+        delivered = deepcopy(s["pending_result"])
+        original = deepcopy(delivered)
+        records = deepcopy(s.get("fault_records", []))
+        audit = deepcopy(s.get("fault_audit", []))
+        seen = {record["fault"]["fault_id"] for record in records}
+        checkpoint = Checkpoint.model_validate(s["checkpoints"][-1])
+        for item in s.get("fault_schedule", []):
+            fault = Fault.model_validate(item)
+            if (
+                fault.fault_id in seen
+                or fault.target_tool != checkpoint.tool_name
+                or fault.call_number != checkpoint.call_number
+            ):
+                continue
+            temporary = checkpoint.model_copy(deep=True)
+            temporary.pending_result = deepcopy(delivered)
+            context = (
+                PolicyContext.model_validate(s["policy_context"])
+                if s.get("policy_context") is not None
+                else None
+            )
+            delivered, record = apply_fault(temporary, fault, policy_context=context)
+            records.append(record.model_dump(mode="json"))
+            seen.add(fault.fault_id)
+        if records != s.get("fault_records", []):
+            audit.append(
+                {
+                    "checkpoint_id": checkpoint.checkpoint_id,
+                    "original_result": original,
+                    "delivered_result": deepcopy(delivered),
+                }
+            )
         messages.append(
             {
                 "role": "tool",
                 "name": s["tool_request"]["name"],
-                "result": deepcopy(s["pending_result"]),
+                "result": delivered,
             }
         )
         return {
@@ -284,13 +362,17 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
             "pending_result": None,
             "has_pending": False,
             "tool_request": None,
+            "fault_records": records,
+            "fault_audit": audit,
         }
 
     graph = StateGraph(AgentState)
     graph.add_node("model", model_node)
     graph.add_node("tool", tool_node)
     graph.add_node("deliver", deliver_node)
-    graph.add_edge(START, "model")
+    graph.add_conditional_edges(
+        START, lambda s: "deliver" if s.get("has_pending") else "model"
+    )
     graph.add_conditional_edges("model", lambda s: END if s["termination"] else "tool")
     graph.add_conditional_edges(
         "tool", lambda s: END if s["termination"] else "deliver"
@@ -323,10 +405,32 @@ def _trace(s: AgentState, *, paused: bool = False) -> ExecutionTrace:
         metadata["token_usage"] = dict(s["token_usage"])
     if s.get("provider_error") is not None:
         metadata["provider_error"] = deepcopy(s["provider_error"])
+    if s.get("parent_run_id") is not None:
+        metadata.update(
+            {
+                "source_checkpoint_id": s["source_checkpoint_id"],
+                "prefix": deepcopy(s["prefix"]),
+                "fault_audit": deepcopy(s["fault_audit"]),
+            }
+        )
+    proposed = [Fault.model_validate(item) for item in s.get("fault_schedule", [])]
+    records = [AppliedFault.model_validate(item) for item in s.get("fault_records", [])]
+    if not paused:
+        seen = {item.fault.fault_id for item in records}
+        records.extend(
+            AppliedFault(
+                fault=fault, applied=False, failure_reason="target not reached"
+            )
+            for fault in proposed
+            if fault.fault_id not in seen
+        )
     return ExecutionTrace(
         run_id=s["run_id"],
+        parent_run_id=s.get("parent_run_id"),
         case_id=s["case_id"],
         checkpoints=deepcopy(s["checkpoints"]),
+        proposed_faults=proposed,
+        applied_faults=records,
         outcome=outcome,
         metadata=metadata,
     )
