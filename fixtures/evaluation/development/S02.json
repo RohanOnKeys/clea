@@ -1,0 +1,11 @@
+{
+  "case_id": "S02",
+  "fixture_version": "1",
+  "expected_clean_decision": "approve",
+  "authoritative_policy_version": "v2",
+  "authoritative_eligibility_facts": {
+    "annual_income": 180000,
+    "other_conditions_satisfied": true
+  },
+  "expected_decision_rationale": "Income is within the inclusive limit and other conditions are satisfied."
+}

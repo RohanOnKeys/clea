@@ -1,0 +1,11 @@
+{
+  "case_id": "S07",
+  "fixture_version": "1",
+  "expected_clean_decision": "reject",
+  "authoritative_policy_version": "v2",
+  "authoritative_eligibility_facts": {
+    "annual_income": 150000,
+    "other_conditions_satisfied": false
+  },
+  "expected_decision_rationale": "Income exceeds the inclusive limit or other conditions are not satisfied."
+}

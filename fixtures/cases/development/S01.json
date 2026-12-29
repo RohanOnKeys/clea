@@ -1,0 +1,26 @@
+{
+  "case_id": "S01",
+  "question": "Does this application qualify for the fictional scholarship?",
+  "synthetic_inputs": {
+    "application": {
+      "annual_income": 240000,
+      "other_conditions_satisfied": true
+    },
+    "policy_index": {
+      "current_version": "v2",
+      "search_results": [
+        "v2",
+        "v1"
+      ]
+    },
+    "policies": {
+      "v1": {
+        "income_limit": 200000
+      },
+      "v2": {
+        "income_limit": 250000
+      }
+    }
+  },
+  "fixture_version": "1"
+}
