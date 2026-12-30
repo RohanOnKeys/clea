@@ -7,7 +7,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from contracts import Case, ExecutionTrace, Fault, FaultOperation
-from faults import load_policy_context
+from faults import PolicyContext, load_policy_context
 from faults.engine import _Corruption, _Missing, _Reorder, _Stale, _tokens
 from fixture_loading import Evaluation
 from runtime.mock import MockTools
@@ -64,6 +64,8 @@ def create_branch(
     source_thread_id: str,
     source_checkpoint_id: str,
     schedule: FaultSchedule | None = None,
+    *,
+    policy_context: PolicyContext | None = None,
 ) -> ExecutionTrace:
     faults = _schedule(schedule)
     if not Path(database).is_file():
@@ -116,16 +118,19 @@ def create_branch(
         child["fault_records"] = []
         child["fault_audit"] = []
         if any(f.operation == FaultOperation.STALE_LOOKUP for f in faults):
-            order = (
-                Path(__file__).resolve().parents[2]
-                / "fixtures"
-                / "policy_order"
-                / "shared"
-                / f"{case.fixture_version}.json"
-            )
-            child["policy_context"] = load_policy_context(case, order).model_dump(
-                mode="json"
-            )
+            if policy_context is None:
+                order = (
+                    Path(__file__).resolve().parents[2]
+                    / "fixtures"
+                    / "policy_order"
+                    / "shared"
+                    / f"{case.fixture_version}.json"
+                )
+                policy_context = load_policy_context(case, order)
+            context = PolicyContext.model_validate(policy_context.model_dump())
+            if context.policies != case.synthetic_inputs.get("policies"):
+                raise ValueError("policy context does not match case")
+            child["policy_context"] = context.model_dump(mode="json")
         result = graph.invoke(
             child,
             config=_settings(child),
