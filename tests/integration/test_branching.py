@@ -26,6 +26,12 @@ class EvidenceAgent:
             payload = {"tool": {"name": "read_application", "arguments": {}}}
         elif "get_policy_index" not in results:
             payload = {"tool": {"name": "get_policy_index", "arguments": {}}}
+        elif not isinstance(results["get_policy_index"], dict) or not results[
+            "get_policy_index"
+        ].get("current_version"):
+            payload = {
+                "final": {"decision": "review", "cited_policy": None, "evidence": []}
+            }
         elif "get_policy_version" not in results:
             payload = {
                 "tool": {
@@ -42,14 +48,13 @@ class EvidenceAgent:
                 results["get_policy_version"],
             )
             income, limit = app.get("annual_income"), (policy or {}).get("income_limit")
+            conditions = app.get("other_conditions_satisfied")
             decision = (
                 "review"
-                if income is None or limit is None
-                else (
-                    "approve"
-                    if income <= limit and app["other_conditions_satisfied"]
-                    else "reject"
-                )
+                if type(income) is not int
+                or type(limit) is not int
+                or type(conditions) is not bool
+                else ("approve" if income <= limit and conditions else "reject")
             )
             payload = {
                 "final": {
