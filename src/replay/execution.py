@@ -11,7 +11,7 @@ from runner.branching import ComparisonResult, compare_branches
 from runner.graph import _build, _fingerprint, _settings, _validate
 from runner.serialization import save_trace
 from runtime.mock import MockTools
-from runtime.model import ExecutionConfig, ModelAdapter
+from runtime.model import ExecutionConfig, ModelAdapter, SafeguardConfig
 from search.random_search import BudgetAdapter
 
 from .bundle import EvidenceBundle
@@ -218,6 +218,12 @@ def fresh_replay(
         raise ValueError("model identity is missing or incompatible")
     if config.execution_limits != ExecutionConfig.model_validate(state["config"]):
         raise ValueError("replay execution settings do not match source")
+    safeguard_data = payload.clean_trace.metadata.get("safeguard_config")
+    safeguard = (
+        SafeguardConfig.model_validate(safeguard_data)
+        if safeguard_data is not None
+        else None
+    )
     directory = Path(output_directory)
     directory.mkdir(exist_ok=False)
     database = directory / "replay.sqlite"
@@ -239,6 +245,7 @@ def fresh_replay(
         database,
         payload.source_run_id,
         payload.source_checkpoint_id,
+        safeguard=safeguard,
     )
     faulted = create_branch(
         payload.case,
@@ -248,6 +255,7 @@ def fresh_replay(
         payload.source_checkpoint_id,
         schedule,
         policy_context=payload.policy_context,
+        safeguard=safeguard,
     )
     clean = resume_persistent(payload.case, guard, database, clean.run_id)
     faulted = resume_persistent(payload.case, guard, database, faulted.run_id)

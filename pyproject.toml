@@ -17,7 +17,7 @@ requires = ["uv_build>=0.10,<0.11"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["contracts", "runtime", "faults", "verification", "search", "runner", "fixture_loading", "replay", "experiments"]
+module-name = ["contracts", "runtime", "faults", "verification", "search", "runner", "fixture_loading", "replay", "experiments", "safeguards"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

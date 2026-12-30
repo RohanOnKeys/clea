@@ -11,7 +11,7 @@ from faults import PolicyContext, load_policy_context
 from faults.engine import _Corruption, _Missing, _Reorder, _Stale, _tokens
 from fixture_loading import Evaluation
 from runtime.mock import MockTools
-from runtime.model import ModelAdapter
+from runtime.model import ModelAdapter, SafeguardConfig
 from verification import Classification, VerificationResult, verify_trace
 
 from .graph import _build, _settings, _trace, _validate
@@ -66,6 +66,7 @@ def create_branch(
     schedule: FaultSchedule | None = None,
     *,
     policy_context: PolicyContext | None = None,
+    safeguard: SafeguardConfig | None = None,
 ) -> ExecutionTrace:
     faults = _schedule(schedule)
     if not Path(database).is_file():
@@ -96,6 +97,8 @@ def create_branch(
         if source["parent_run_id"] is not None:
             raise ValueError("branching from a branch is not supported")
         child = deepcopy(source)
+        if safeguard is not None:
+            child["config"]["safeguard"] = safeguard.model_dump(mode="json")
         child_id = str(uuid4())
         previous = None
         for checkpoint in child["checkpoints"]:

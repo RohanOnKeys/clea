@@ -8,7 +8,7 @@ from contracts import AppliedFault, Case, Decision, ExecutionTrace
 from fixture_loading import Evaluation
 from runner import create_branch, resume_persistent, start_persistent
 from runner.branching import ComparisonResult, FaultSchedule, compare_branches
-from runtime.model import ExecutionConfig, ModelAdapter
+from runtime.model import ExecutionConfig, ModelAdapter, SafeguardConfig
 from verification import Classification, VerificationResult, verify_trace
 
 from .random_search import BudgetAdapter, schedule_signature
@@ -73,11 +73,14 @@ class ConfirmationEvaluator:
         evaluation: Evaluation,
         database: str | Path,
         config: ConfirmationConfig,
+        *,
+        safeguard: SafeguardConfig | None = None,
     ):
         self.case = case.model_copy(deep=True)
         self.evaluation = evaluation.model_copy(deep=True)
         self.database = Path(database)
         self.config = config
+        self.safeguard = safeguard
         self.guard = BudgetAdapter(adapter, config.total_model_request_budget)
 
     def confirm(
@@ -145,7 +148,12 @@ class ConfirmationEvaluator:
                     raise ValueError("fresh source failed or target was not reached")
                 checkpoint_id = checkpoint.checkpoint_id
                 clean = create_branch(
-                    self.case, self.guard, self.database, source.run_id, checkpoint_id
+                    self.case,
+                    self.guard,
+                    self.database,
+                    source.run_id,
+                    checkpoint_id,
+                    safeguard=self.safeguard,
                 )
                 faulted = create_branch(
                     self.case,
@@ -154,6 +162,7 @@ class ConfirmationEvaluator:
                     source.run_id,
                     checkpoint_id,
                     schedule,
+                    safeguard=self.safeguard,
                 )
                 clean = resume_persistent(
                     self.case, self.guard, self.database, clean.run_id

@@ -122,6 +122,16 @@ class EvidencePayload(BaseModel):
             raise ValueError("comparison does not match recorded traces")
         if self.comparison.source_checkpoint_id != self.source_checkpoint_id:
             raise ValueError("comparison source checkpoint does not match")
+        if self.clean_trace.metadata.get(
+            "safeguard_config"
+        ) != self.faulted_trace.metadata.get("safeguard_config"):
+            raise ValueError("branch safeguard configurations differ")
+        if self.clean_trace.metadata.get("safeguard_config") is not None:
+            from runtime.model import SafeguardConfig
+
+            SafeguardConfig.model_validate(
+                self.clean_trace.metadata["safeguard_config"]
+            )
         prefix = state["checkpoints"]
         for trace in (self.clean_trace, self.faulted_trace):
             history = trace.metadata.get("message_history")

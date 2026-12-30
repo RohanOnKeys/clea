@@ -3,12 +3,12 @@ import json
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
-from typing import TypedDict
+from typing import Literal, TypedDict
 from uuid import uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_serializer
 
 from contracts import AppliedFault, Case, Checkpoint, ExecutionTrace, Fault, Outcome
 from faults import PolicyContext, apply_fault
@@ -40,6 +40,7 @@ class AgentState(TypedDict):
     tool_calls: int
     token_usage: dict
     usage_missing_requests: int
+    model_retry_attempts: int
     checkpoints: list
     final: dict | None
     error: str | None
@@ -53,6 +54,22 @@ class AgentState(TypedDict):
     fault_records: list
     fault_audit: list
     policy_context: dict | None
+    guard: dict
+
+
+class _GuardState(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    phase: Literal["check", "recheck", "recovery_policy", "reconsider", "done"]
+    events: list[dict[str, JsonValue]]
+    start_model_calls: int = Field(ge=0)
+    start_tool_calls: int = Field(ge=0)
+    start_active_ms: float = Field(ge=0)
+    start_token_usage: dict[str, int] = Field(default_factory=dict)
+    start_missing_usage_requests: int = Field(default=0, ge=0)
+    start_retry_attempts: int = Field(default=0, ge=0)
+    intended_final: dict[str, JsonValue]
+    initial_final: dict[str, JsonValue] | None = None
+    action: str | None = None
 
 
 class _SavedState(BaseModel):
@@ -74,6 +91,7 @@ class _SavedState(BaseModel):
     tool_calls: int = Field(ge=0)
     token_usage: dict[str, int]
     usage_missing_requests: int = Field(ge=0)
+    model_retry_attempts: int = Field(default=0, ge=0)
     checkpoints: list[dict[str, JsonValue]]
     final: dict[str, JsonValue] | None
     error: str | None
@@ -87,6 +105,15 @@ class _SavedState(BaseModel):
     fault_records: list[dict[str, JsonValue]] = Field(default_factory=list)
     fault_audit: list[dict[str, JsonValue]] = Field(default_factory=list)
     policy_context: dict[str, JsonValue] | None = None
+    guard: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_fields(self, handler):
+        data = handler(self)
+        for key in ("guard", "model_retry_attempts"):
+            if key not in self.model_fields_set:
+                data.pop(key, None)
+        return data
 
 
 def _fingerprint(case: Case) -> str:
@@ -118,6 +145,7 @@ def _initial(case: Case, config: ExecutionConfig, adapter: ModelAdapter) -> Agen
         "tool_calls": 0,
         "token_usage": {},
         "usage_missing_requests": 0,
+        "model_retry_attempts": 0,
         "checkpoints": [],
         "final": None,
         "error": None,
@@ -131,11 +159,14 @@ def _initial(case: Case, config: ExecutionConfig, adapter: ModelAdapter) -> Agen
         "fault_records": [],
         "fault_audit": [],
         "policy_context": None,
+        "guard": {},
     }
 
 
 def _validate(state: dict, case: Case, thread_id: str) -> AgentState:
     saved = _SavedState.model_validate(state)
+    if saved.guard:
+        _GuardState.model_validate(saved.guard)
     if saved.schema_version != 1 or saved.run_id != thread_id:
         raise ValueError("incompatible persisted execution identity")
     if (
@@ -165,6 +196,8 @@ def _validate(state: dict, case: Case, thread_id: str) -> AgentState:
         raise ValueError("tool counters disagree")
     if saved.usage_missing_requests > saved.model_calls:
         raise ValueError("usage count exceeds model calls")
+    if saved.model_retry_attempts > saved.model_calls:
+        raise ValueError("retry count exceeds model calls")
     if saved.has_pending:
         if not saved.tool_request or not saved.checkpoints or not saved.messages:
             raise ValueError("invalid pending tool state")
@@ -207,6 +240,7 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
         calls = s["model_calls"]
         usage = dict(s["token_usage"])
         missing = s["usage_missing_requests"]
+        retries = s.get("model_retry_attempts", 0)
         update = {}
         for attempt in range(cfg.max_retries + 1):
             if calls >= cfg.max_model_calls:
@@ -220,6 +254,8 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
                 response = ModelResponse.model_validate(response.model_dump())
                 if attempt > 0 and callable(getattr(adapter, "record_retry", None)):
                     adapter.record_retry()
+                if attempt > 0:
+                    retries += 1
             except Exception as exc:  # noqa: BLE001
                 if getattr(exc, "request_not_attempted", False):
                     calls -= 1
@@ -227,6 +263,8 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
                     break
                 if attempt > 0 and callable(getattr(adapter, "record_retry", None)):
                     adapter.record_retry()
+                if attempt > 0:
+                    retries += 1
                 reported = getattr(exc, "usage", None)
                 if reported is None and response is not None:
                     reported = getattr(response, "usage", None)
@@ -259,10 +297,38 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
                         "termination": "error",
                     }
                 else:
-                    update = {
-                        "final": response.final.model_dump(mode="json"),
-                        "termination": "success",
-                    }
+                    final = response.final.model_dump(mode="json")
+                    guard = deepcopy(s.get("guard", {}))
+                    if (
+                        cfg.safeguard.enabled
+                        and cfg.safeguard.policy_consistency_checking
+                    ):
+                        guard.setdefault("events", [])
+                        guard.setdefault("initial_final", deepcopy(final))
+                        guard.setdefault("start_model_calls", calls)
+                        guard.setdefault("start_tool_calls", s["tool_calls"])
+                        guard.setdefault("start_token_usage", deepcopy(usage))
+                        guard.setdefault("start_missing_usage_requests", missing)
+                        guard.setdefault("start_retry_attempts", retries)
+                        guard.setdefault(
+                            "start_active_ms",
+                            s["active_ms"] + (perf_counter() - started) * 1000,
+                        )
+                        guard["phase"] = (
+                            "recheck" if guard.get("phase") == "reconsider" else "check"
+                        )
+                        guard["intended_final"] = final
+                        update = {
+                            "guard": guard,
+                            "final": final,
+                            "termination": None,
+                            "tool_request": {
+                                "name": "get_policy_index",
+                                "arguments": {},
+                            },
+                        }
+                    else:
+                        update = {"final": final, "termination": "success"}
             else:
                 update = {"tool_request": response.tool.model_dump(mode="json")}
             break
@@ -271,6 +337,7 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
             "model_calls": calls,
             "token_usage": usage,
             "usage_missing_requests": missing,
+            "model_retry_attempts": retries,
             "active_ms": s["active_ms"] + (perf_counter() - started) * 1000,
         }
 
@@ -370,10 +437,162 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
             "fault_audit": audit,
         }
 
+    def guard_node(s: AgentState):
+        started = perf_counter()
+        guard = deepcopy(s["guard"])
+        phase = guard["phase"]
+        messages = deepcopy(s["messages"])
+        final = deepcopy(s["final"])
+        cfg = ExecutionConfig.model_validate(s["config"]).safeguard
+        if phase == "recovery_policy":
+            result = messages[-1].get("result")
+            guard["events"].append(
+                {
+                    "event": "recovery_policy",
+                    "result": deepcopy(result),
+                    "checkpoint_id": s["checkpoints"][-1]["checkpoint_id"],
+                }
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "A fresh policy observation was obtained. Reconsider the decision using the latest index and retrieved policy. Refer for review if the evidence is insufficient.",
+                }
+            )
+            guard["phase"] = "reconsider"
+            return {
+                "guard": guard,
+                "messages": messages,
+                "final": None,
+                "active_ms": s["active_ms"] + (perf_counter() - started) * 1000,
+            }
+        fresh = messages[-1].get("result")
+        current = fresh.get("current_version") if isinstance(fresh, dict) else None
+        previous_indexes = [
+            m.get("result")
+            for m in messages[:-2]
+            if m.get("role") == "tool" and m.get("name") == "get_policy_index"
+        ]
+        previous = (
+            previous_indexes[-1].get("current_version")
+            if previous_indexes and isinstance(previous_indexes[-1], dict)
+            else None
+        )
+        policy_requests = [
+            m["tool"]["arguments"].get("version")
+            for m in messages
+            if m.get("role") == "assistant"
+            and isinstance(m.get("tool"), dict)
+            and m["tool"].get("name") == "get_policy_version"
+        ]
+        policy_results = [
+            m.get("result")
+            for m in messages
+            if m.get("role") == "tool" and m.get("name") == "get_policy_version"
+        ]
+        requested = policy_requests[-1] if policy_requests else None
+        retrieved = policy_results[-1] if policy_results else None
+        stated = retrieved.get("version") if isinstance(retrieved, dict) else None
+        applications = [
+            m.get("result")
+            for m in messages
+            if m.get("role") == "tool" and m.get("name") == "read_application"
+        ]
+        application = applications[-1] if applications else None
+        evidence_available = (
+            isinstance(application, dict)
+            and type(application.get("annual_income")) is int
+            and type(application.get("other_conditions_satisfied")) is bool
+            and isinstance(retrieved, dict)
+            and type(retrieved.get("income_limit")) is int
+        )
+        cited = final.get("cited_policy")
+        valid = (
+            isinstance(current, str)
+            and bool(current)
+            and previous == current
+            and requested == current
+            and isinstance(retrieved, dict)
+            and evidence_available
+            and (stated is None or stated == requested)
+            and cited == current
+        )
+        guard["events"].append(
+            {
+                "event": "consistent" if valid else "inconsistency",
+                "checkpoint_id": s["checkpoints"][-1]["checkpoint_id"],
+                "triggering_checkpoint_id": next(
+                    (
+                        item["checkpoint_id"]
+                        for item in reversed(s["checkpoints"][:-1])
+                        if item["tool_name"] == "get_policy_index"
+                    ),
+                    None,
+                ),
+                "previous_index": previous,
+                "fresh_index": deepcopy(fresh),
+                "requested_version": requested,
+                "retrieved_version": stated,
+                "cited_policy": cited,
+                "intended_decision": final.get("decision"),
+                "eligibility_evidence_available": evidence_available,
+            }
+        )
+        guard["phase"] = "done"
+        if valid:
+            guard["action"] = (
+                "recovery_succeeded" if phase == "recheck" else "no_inconsistency"
+            )
+            return {
+                "guard": guard,
+                "termination": "success",
+                "active_ms": s["active_ms"] + (perf_counter() - started) * 1000,
+            }
+        if (
+            phase == "check"
+            and cfg.max_recovery_attempts
+            and isinstance(current, str)
+            and current
+        ):
+            guard["events"].append({"event": "recovery_attempted", "version": current})
+            guard["phase"] = "recovery_policy"
+            return {
+                "guard": guard,
+                "tool_request": {
+                    "name": "get_policy_version",
+                    "arguments": {"version": current},
+                },
+                "active_ms": s["active_ms"] + (perf_counter() - started) * 1000,
+            }
+        guard["action"] = (
+            "review_referral" if cfg.review_on_unresolved else "recovery_unsuccessful"
+        )
+        if phase == "recheck" or not cfg.max_recovery_attempts:
+            guard["events"].append({"event": "recovery_budget_exhausted"})
+        guard["events"].append(
+            {"event": guard["action"], "reason": "unresolved_policy_inconsistency"}
+        )
+        if cfg.review_on_unresolved:
+            final = {
+                "decision": "review",
+                "cited_policy": cited,
+                "evidence": [
+                    *final.get("evidence", []),
+                    {"guard_reason": "unresolved_policy_inconsistency"},
+                ],
+            }
+        return {
+            "guard": guard,
+            "final": final,
+            "termination": "success",
+            "active_ms": s["active_ms"] + (perf_counter() - started) * 1000,
+        }
+
     graph = StateGraph(AgentState)
     graph.add_node("model", model_node)
     graph.add_node("tool", tool_node)
     graph.add_node("deliver", deliver_node)
+    graph.add_node("guard", guard_node)
     graph.add_conditional_edges(
         START, lambda s: "deliver" if s.get("has_pending") else "model"
     )
@@ -381,22 +600,49 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
     graph.add_conditional_edges(
         "tool", lambda s: END if s["termination"] else "deliver"
     )
-    graph.add_edge("deliver", "model")
+    graph.add_conditional_edges(
+        "deliver",
+        lambda s: (
+            "guard"
+            if s.get("guard", {}).get("phase")
+            in ("check", "recheck", "recovery_policy")
+            else "model"
+        ),
+    )
+    graph.add_conditional_edges(
+        "guard",
+        lambda s: (
+            END
+            if s["termination"]
+            else ("model" if s["guard"]["phase"] == "reconsider" else "tool")
+        ),
+    )
     return graph.compile(checkpointer=checkpointer)
 
 
 def _trace(s: AgentState, *, paused: bool = False) -> ExecutionTrace:
     outcome = None
+    guard_action = s.get("guard", {}).get("action")
+    if not paused and s.get("guard") and s.get("termination") in ("budget", "error"):
+        guard_action = (
+            "recovery_budget_exhausted"
+            if s["termination"] == "budget"
+            else "technical_failure"
+        )
     if not paused:
-        if s["final"] is not None:
+        if s["final"] is not None and s["termination"] == "success":
             outcome = Outcome(
-                **s["final"], model_calls=s["model_calls"], latency_ms=s["active_ms"]
+                **s["final"],
+                model_calls=s["model_calls"],
+                latency_ms=s["active_ms"],
+                **({"guard_action": guard_action} if guard_action is not None else {}),
             )
         else:
             outcome = Outcome(
                 error_type=s["error"] or "ExecutionError",
                 model_calls=s["model_calls"],
                 latency_ms=s["active_ms"],
+                **({"guard_action": guard_action} if guard_action is not None else {}),
             )
     metadata = {
         "fixture_version": s["fixture_version"],
@@ -405,10 +651,42 @@ def _trace(s: AgentState, *, paused: bool = False) -> ExecutionTrace:
         "message_history": deepcopy(s["messages"]),
         "usage_missing_requests": s["usage_missing_requests"],
     }
+    guard_config = ExecutionConfig.model_validate(s["config"]).safeguard
+    if guard_config.enabled:
+        metadata["safeguard_config"] = guard_config.model_dump(mode="json")
     if s["token_usage"]:
         metadata["token_usage"] = dict(s["token_usage"])
     if s.get("provider_error") is not None:
         metadata["provider_error"] = deepcopy(s["provider_error"])
+    if s.get("guard"):
+        guard = deepcopy(s["guard"])
+        if guard_action and not guard.get("action"):
+            guard["action"] = guard_action
+            guard.setdefault("events", []).append(
+                {"event": guard_action, "reason": s.get("error")}
+            )
+        guard["additional_model_calls"] = s["model_calls"] - guard.get(
+            "start_model_calls", s["model_calls"]
+        )
+        guard["additional_tool_calls"] = s["tool_calls"] - guard.get(
+            "start_tool_calls", s["tool_calls"]
+        )
+        before_usage = guard.get("start_token_usage", {})
+        guard["additional_known_token_usage"] = {
+            key: value - before_usage.get(key, 0)
+            for key, value in s["token_usage"].items()
+            if value != before_usage.get(key, 0)
+        }
+        guard["additional_missing_usage_requests"] = s[
+            "usage_missing_requests"
+        ] - guard.get("start_missing_usage_requests", s["usage_missing_requests"])
+        guard["additional_retry_attempts"] = s.get(
+            "model_retry_attempts", 0
+        ) - guard.get("start_retry_attempts", s.get("model_retry_attempts", 0))
+        guard["latency_ms"] = max(
+            0, s["active_ms"] - guard.get("start_active_ms", s["active_ms"])
+        )
+        metadata["guard"] = guard
     if s.get("parent_run_id") is not None:
         metadata.update(
             {

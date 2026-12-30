@@ -10,6 +10,15 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from contracts import Decision
 
 
+class SafeguardConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    policy_consistency_checking: bool = True
+    max_recovery_attempts: int = Field(default=1, ge=0, le=1, strict=True)
+    review_on_unresolved: bool = True
+
+
 class ExecutionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
@@ -17,6 +26,7 @@ class ExecutionConfig(BaseModel):
     max_model_calls: int = Field(default=12, gt=0, strict=True)
     max_tool_calls: int = Field(default=8, ge=0, strict=True)
     max_retries: int = Field(default=2, ge=0, strict=True)
+    safeguard: SafeguardConfig = Field(default_factory=SafeguardConfig)
 
     @classmethod
     def from_env(cls):
