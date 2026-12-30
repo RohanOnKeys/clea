@@ -35,6 +35,39 @@ __all__ = [
     "save_search",
     "schedule_signature",
 ]
+from .reduction import (
+    ReductionAttempt,
+    ReductionClassification,
+    ReductionConfig,
+    ReductionResult,
+    candidate_from_search,
+    reduce_faults,
+    reduce_search_candidate,
+    save_reduction,
+)
+from .reproduction import (
+    ConfirmationConfig,
+    ConfirmationEvaluator,
+    ConfirmationTrial,
+    ReproductionResult,
+    ReproductionStatus,
+)
+
+__all__ += [
+    "ConfirmationConfig",
+    "ConfirmationEvaluator",
+    "ConfirmationTrial",
+    "ReductionAttempt",
+    "ReductionClassification",
+    "ReductionConfig",
+    "ReductionResult",
+    "ReproductionResult",
+    "ReproductionStatus",
+    "candidate_from_search",
+    "reduce_faults",
+    "reduce_search_candidate",
+    "save_reduction",
+]
 from .genetic import (
     GeneticCandidate,
     GeneticConfig,
