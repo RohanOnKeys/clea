@@ -104,7 +104,7 @@ class ConfirmationEvaluator:
         trials = []
         budget_exhausted = False
         for _ in range(self.config.confirmation_pairs):
-            if self.guard.limit is not None and self.guard.requests >= self.guard.limit:
+            if self.guard.exhausted:
                 budget_exhausted = True
                 break
             before = self.guard.requests
@@ -201,7 +201,7 @@ class ConfirmationEvaluator:
                     error_type=error_type,
                 )
             )
-            if self.guard.limit is not None and self.guard.requests >= self.guard.limit:
+            if self.guard.exhausted:
                 budget_exhausted = True
                 break
         clean_ok = all(

@@ -218,11 +218,15 @@ def _build(adapter: ModelAdapter, tools, checkpointer=None):
                 response = adapter.request(deepcopy(s["messages"]), cfg.timeout_seconds)
                 reported = response.usage
                 response = ModelResponse.model_validate(response.model_dump())
+                if attempt > 0 and callable(getattr(adapter, "record_retry", None)):
+                    adapter.record_retry()
             except Exception as exc:  # noqa: BLE001
                 if getattr(exc, "request_not_attempted", False):
                     calls -= 1
                     update = {"error": type(exc).__name__, "termination": "budget"}
                     break
+                if attempt > 0 and callable(getattr(adapter, "record_retry", None)):
+                    adapter.record_retry()
                 reported = getattr(exc, "usage", None)
                 if reported is None and response is not None:
                     reported = getattr(response, "usage", None)

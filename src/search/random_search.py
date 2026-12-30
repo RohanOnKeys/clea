@@ -87,6 +87,19 @@ class BudgetAdapter:
         self.requests = initial_requests
         self.usage = dict(initial_usage or {})
         self.missing = missing
+        self.retries = 0
+
+    @property
+    def exhausted(self):
+        return (self.limit is not None and self.requests >= self.limit) or bool(
+            getattr(self.adapter, "exhausted", False)
+        )
+
+    def record_retry(self):
+        self.retries += 1
+        callback = getattr(self.adapter, "record_retry", None)
+        if callback is not None:
+            callback()
 
     def request(self, messages, timeout_seconds):
         if self.limit is not None and self.requests >= self.limit:
@@ -95,6 +108,9 @@ class BudgetAdapter:
         try:
             response = self.adapter.request(messages, timeout_seconds)
         except Exception as exc:
+            if getattr(exc, "request_not_attempted", False):
+                self.requests -= 1
+                raise
             self._add(getattr(exc, "usage", None))
             raise
         self._add(getattr(response, "usage", None))
@@ -336,6 +352,8 @@ def random_search(
     evaluation: Evaluation,
     config: SearchConfig,
     database: str | Path,
+    *,
+    on_candidate=None,
 ) -> SearchResult:
     started = perf_counter()
     verify_trace(clean, evaluation)
@@ -367,11 +385,11 @@ def random_search(
     )
     pool = generate_candidates(case, clean)
     schedules, attempts, rejections, reason = sample_schedules(pool, config)
-    if guard.limit is not None and guard.requests >= guard.limit:
+    if guard.exhausted:
         reason = "model_request_budget"
     outcomes = []
     for schedule in schedules:
-        if guard.limit is not None and guard.requests >= guard.limit:
+        if guard.exhausted:
             reason = "model_request_budget"
             break
         signature = schedule_signature(schedule)
@@ -402,7 +420,9 @@ def random_search(
                 physical_model_requests=guard.requests - before,
             )
         outcomes.append(outcome)
-        if guard.limit is not None and guard.requests >= guard.limit:
+        if on_candidate is not None:
+            on_candidate(outcome.model_copy(deep=True))
+        if guard.exhausted:
             reason = "model_request_budget"
             break
     ranking = rank_candidates(outcomes)

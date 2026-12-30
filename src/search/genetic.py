@@ -177,6 +177,8 @@ def genetic_search(
     evaluation: Evaluation,
     config: GeneticConfig,
     database: str | Path,
+    *,
+    on_candidate=None,
 ) -> GeneticResult:
     started = perf_counter()
     verify_trace(clean, evaluation)
@@ -265,6 +267,8 @@ def genetic_search(
                 fallback=fallback,
             )
         )
+        if on_candidate is not None:
+            on_candidate(archive[-1].model_copy(deep=True))
 
     for generation in range(1, config.generations + 1):
         parent_items = (
@@ -281,7 +285,7 @@ def genetic_search(
             if len(archive) >= config.max_candidate_evaluations:
                 termination = "candidate_budget"
                 break
-            if guard.limit is not None and guard.requests >= guard.limit:
+            if guard.exhausted:
                 termination = "model_request_budget"
                 break
             parents = []
