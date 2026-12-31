@@ -32,6 +32,8 @@ from search.reproduction import (
 )
 from verification import VerificationResult, verify_trace
 
+from .provenance import ROOT, SourceProvenance, capture_source, validate_source
+
 HELDOUT = ("S03", "S04", "S05", "S06", "S07", "S08")
 
 
@@ -55,6 +57,7 @@ class ExperimentConfig(BaseModel):
     class_balance: dict[str, int]
     repository_revision: str | None = None
     working_tree_dirty: bool | None = None
+    source_provenance: SourceProvenance | None = None
     execution_limits: ExecutionConfig = Field(default_factory=ExecutionConfig)
     output_directory: str
     execution_source: Literal["scripted", "live"]
@@ -199,6 +202,7 @@ def _revision():
             capture_output=True,
             text=True,
             check=True,
+            cwd=ROOT,
         ).stdout.strip()
         dirty = bool(
             subprocess.run(
@@ -206,6 +210,7 @@ def _revision():
                 capture_output=True,
                 text=True,
                 check=True,
+                cwd=ROOT,
             ).stdout.strip()
         )
         return revision if re.fullmatch(r"[0-9a-f]{40,64}", revision) else None, dirty
@@ -255,6 +260,7 @@ def make_config(
         ),
         repository_revision=revision,
         working_tree_dirty=dirty,
+        source_provenance=capture_source(),
         execution_limits=execution_limits or ExecutionConfig(),
         output_directory=output_directory,
         execution_source=execution_source,
@@ -315,6 +321,10 @@ class _ArtifactSafeAdapter:
         except ValueError:
             raise _SensitiveResponseError(getattr(response, "usage", None)) from None
         return response
+
+
+class ProvenanceChanged(RuntimeError):
+    request_not_attempted = True
 
 
 def screen_case(
@@ -719,6 +729,24 @@ def load_experiment(path: str | Path) -> ExperimentResult:
 def run_experiment(config: ExperimentConfig, adapter: ModelAdapter) -> ExperimentResult:
     started = perf_counter()
     config = ExperimentConfig.model_validate_json(config.model_dump_json())
+    if config.source_provenance is None:
+        revision, dirty = _revision()
+        if (
+            config.repository_revision is not None
+            and config.repository_revision != revision
+        ) or (
+            config.working_tree_dirty is not None and config.working_tree_dirty != dirty
+        ):
+            raise ValueError(
+                "legacy execution configuration does not match current Git state"
+            )
+        config = config.model_copy(
+            update={
+                "repository_revision": revision,
+                "working_tree_dirty": dirty,
+                "source_provenance": capture_source(),
+            }
+        )
     if getattr(adapter, "model", None) != config.model_identity:
         raise ValueError("adapter model does not match frozen protocol")
     cases = {item.case_id: item for item in load_cases("heldout")}
@@ -775,6 +803,17 @@ def run_experiment(config: ExperimentConfig, adapter: ModelAdapter) -> Experimen
         _verify_protocol(protocol, digest)
         if config.model_dump_json() != config_snapshot:
             raise ValueError("experiment settings changed")
+        if config.source_provenance is not None:
+            try:
+                validate_source(config.source_provenance)
+                revision, dirty = _revision()
+                if (
+                    revision != config.repository_revision
+                    or dirty != config.working_tree_dirty
+                ):
+                    raise ValueError("Git revision or working-tree state changed")
+            except (OSError, ValueError) as exc:
+                raise ProvenanceChanged(str(exc)) from exc
 
     try:
         for case_id in config.case_ids:
@@ -797,6 +836,7 @@ def run_experiment(config: ExperimentConfig, adapter: ModelAdapter) -> Experimen
                 screening_retries += guard.retries - before[3]
             _write(output / "screening" / f"{case_id}.json", result)
             screening.append(result)
+            check()
         by_case = {item.case_id: item for item in screening}
         for case_index, case_id in enumerate(config.case_ids):
             if not by_case[case_id].eligible:
@@ -845,6 +885,7 @@ def run_experiment(config: ExperimentConfig, adapter: ModelAdapter) -> Experimen
                         candidate = item.candidate if method == "genetic" else item
                         if len(record.initial_signatures) < 4:
                             record.initial_signatures.append(candidate.signature)
+                        check()
 
                     try:
                         new = execute_search(
@@ -939,10 +980,12 @@ def run_experiment(config: ExperimentConfig, adapter: ModelAdapter) -> Experimen
                             confirmation,
                         )
                         record.confirmation = confirmation
+                    check()
         check()
         evidence = select_evidence(
             config, cases, evaluations, searches, database, output
         )
+        check()
         if (
             any("screening_budget_exhaustion" in item.exclusions for item in screening)
             or any(item.status not in ("completed", "excluded") for item in searches)
@@ -953,7 +996,11 @@ def run_experiment(config: ExperimentConfig, adapter: ModelAdapter) -> Experimen
         ):
             status = "partial"
     except Exception as exc:  # noqa: BLE001
-        status = "partial"
+        status = (
+            "provenance_compromised"
+            if isinstance(exc, ProvenanceChanged)
+            else "partial"
+        )
         error_type = type(exc).__name__
     summary = summarize(config, screening, searches)
     source_ids = {item.source_run_id for item in screening if item.eligible}

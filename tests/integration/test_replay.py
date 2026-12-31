@@ -292,6 +292,11 @@ def test_integrity_schema_fixture_and_secrets(tmp_path, monkeypatch):
         EvidenceBundle.model_validate(data)
     data = json.loads(bundle.model_dump_json())
     data["payload"]["fixture_fingerprint"] = "wrong"
+    import hashlib
+
+    from replay.bundle import _canonical_data
+
+    data["sha256"] = hashlib.sha256(_canonical_data(data["payload"])).hexdigest()
     with pytest.raises(ValidationError, match="fingerprint"):
         EvidenceBundle.model_validate(data)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-test-abcdef")
@@ -367,6 +372,57 @@ def test_optional_confirmation_and_reduction(tmp_path):
     assert view.confirmation["status"] == "reproduced"
     assert view.reduction["classification"] == "original_already_1_minimal"
     assert len(view.confirmation["trials"]) == 3
+
+
+def test_legacy_nested_confirmation_checksum_before_defaults(tmp_path, monkeypatch):
+    import hashlib
+
+    from replay.bundle import _canonical_data
+    from search import ConfirmationConfig, ConfirmationEvaluator
+
+    assert "safeguard" in ExecutionConfig().model_dump(mode="json")
+
+    bundle, _ = make_evidence(tmp_path)
+    payload = bundle.payload
+    evaluator = ConfirmationEvaluator(
+        payload.case,
+        EvidenceAgent(),
+        payload.evaluation,
+        tmp_path / "legacy-confirmation.sqlite",
+        ConfirmationConfig(),
+    )
+    confirmation = evaluator.confirm(payload.original_schedule, Decision.REJECT)
+    bundle = export_bundle(
+        payload.case,
+        payload.evaluation,
+        tmp_path / "source.sqlite",
+        payload.source_run_id,
+        payload.source_checkpoint_id,
+        payload.clean_trace,
+        payload.faulted_trace,
+        execution_source="scripted",
+        confirmation=confirmation,
+    )
+    current = json.loads(bundle.model_dump_json())
+    legacy = json.loads(bundle.model_dump_json())
+    legacy["payload"]["confirmation"]["execution_limits"].pop("safeguard", None)
+    legacy["sha256"] = hashlib.sha256(_canonical_data(legacy["payload"])).hexdigest()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    legacy_path = tmp_path / "legacy-nested.json"
+    legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+    restored = load_bundle(legacy_path)
+    assert playback(restored).confirmation["status"] == "reproduced"
+    assert (
+        "safeguard"
+        not in json.loads(restored.model_dump_json())["payload"]["confirmation"][
+            "execution_limits"
+        ]
+    )
+    assert EvidenceBundle.model_validate(current) == bundle
+    for data in (legacy, current):
+        data["payload"]["case"]["question"] = "tampered"
+        with pytest.raises(ValidationError, match="integrity"):
+            EvidenceBundle.model_validate(data)
 
 
 @pytest.mark.parametrize("unreached", [False, True])

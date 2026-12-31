@@ -166,6 +166,21 @@ class AnalyticsResult(BaseModel):
             ref = section.get("reference")
             if ref is not None and not _safe_reference(ref):
                 raise ValueError("invalid analytics artifact reference")
+        from .integrity import validate_report
+
+        validate_report(self)
+        if any(
+            section.get("reference") is None
+            for section in [
+                self.experiment_overview,
+                *self.reductions,
+                *self.mitigations,
+                *self.evidence,
+            ]
+        ):
+            warning = "Some aggregates cannot be independently revalidated without their underlying artifact references."
+            if warning not in self.warnings:
+                self.warnings.append(warning)
         return self
 
 
@@ -1307,6 +1322,22 @@ def build_report(
     warnings = [
         "Experiment, search, confirmation and reduction records have no explicit schema version; validated against current contracts."
     ]
+    if (
+        refs.get("experiment") is None
+        or any(
+            refs.get(f"reduction:{i}") is None for i, _ in enumerate(reductions or [])
+        )
+        or any(
+            refs.get(f"mitigation:{i}") is None for i, _ in enumerate(mitigations or [])
+        )
+    ):
+        warnings.append(
+            "Some aggregates cannot be independently revalidated without their underlying artifact references."
+        )
+    if experiment.config.source_provenance is None:
+        warnings.append(
+            "Historical experiment has no captured source-file, loaded-function, lockfile or Python fingerprints."
+        )
     if experiment.status != "completed":
         warnings.append("Experiment is partial; incomplete searches remain visible.")
     if experiment.config.sampling_settings is None:
@@ -1484,6 +1515,15 @@ def build_report(
             for r in experiment.searches
         ),
         "status": experiment.status,
+        "source_provenance_status": (
+            "compromised"
+            if experiment.status == "provenance_compromised"
+            else "captured"
+            if experiment.config.source_provenance is not None
+            else "unavailable"
+        ),
+        "repository_revision": experiment.config.repository_revision,
+        "working_tree_dirty_at_capture": experiment.config.working_tree_dirty,
         "reference": refs.get("experiment"),
         "physical_model_requests": experiment.accounting.get("physical_model_requests"),
         "known_token_usage": experiment.accounting.get("known_token_usage"),
@@ -1667,6 +1707,100 @@ def load_analytics(path: str | Path) -> AnalyticsResult:
             raise ValueError(
                 "analytics artifact reference is missing or escapes output directory"
             )
+    experiment_ref = result.experiment_overview.get("reference")
+    if experiment_ref is not None:
+        source = load_experiment_artifacts(root / experiment_ref)
+        rebuilt = build_report(source)
+        if source.config.source_provenance is None:
+            warning = "Historical experiment has no captured source-file, loaded-function, lockfile or Python fingerprints."
+            if warning not in result.warnings:
+                result.warnings.append(warning)
+        for key, value in result.experiment_overview.items():
+            if (
+                key != "reference"
+                and key in rebuilt.experiment_overview
+                and rebuilt.experiment_overview[key] != value
+            ):
+                raise ValueError(f"analytics overview {key} disagrees with experiment")
+        for field in (
+            "search_comparison",
+            "fragility_matrix",
+            "multi_fault",
+            "human_impact",
+            "execution_accounting",
+            "trial_timeline",
+        ):
+            if getattr(result, field) != getattr(rebuilt, field):
+                raise ValueError(f"analytics {field} disagrees with experiment")
+    else:
+        warning = "Some aggregates cannot be independently revalidated without their underlying artifact references."
+        if warning not in result.warnings:
+            result.warnings.append(warning)
+    for sections, loader, summarize_section in (
+        (result.reductions, load_reduction, summarize_reduction),
+        (result.mitigations, load_mitigation, summarize_mitigation),
+    ):
+        for section in sections:
+            ref = section.get("reference")
+            if ref is None:
+                warning = "Some aggregates cannot be independently revalidated without their underlying artifact references."
+                if warning not in result.warnings:
+                    result.warnings.append(warning)
+                continue
+            expected = summarize_section(loader(root / ref))
+            if {k: v for k, v in section.items() if k != "reference"} != expected:
+                raise ValueError(
+                    "analytics evidence summary disagrees with source record"
+                )
+    bundles = {}
+    for item in result.evidence:
+        ref = item.get("reference")
+        if item.get("evidence_kind") == "recorded_playback" and ref is not None:
+            bundle = load_bundle(root / ref)
+            payload = bundle.payload
+            expected = {
+                "bundle_id": payload.bundle_id,
+                "case_id": payload.case.case_id,
+                "split": "development"
+                if payload.case.case_id in ("S01", "S02")
+                else "heldout",
+                "execution_source": payload.execution_source,
+                "model_identity": payload.source_state.model_identity,
+                "fixture_version": payload.case.fixture_version,
+                "fixture_fingerprint": payload.fixture_fingerprint,
+                "execution_settings": payload.source_state.config,
+                "playback": playback(bundle).model_dump(mode="json"),
+            }
+            if any(item.get(key) != value for key, value in expected.items()):
+                raise ValueError("analytics playback disagrees with evidence bundle")
+            bundles[bundle.payload.bundle_id] = bundle
+    for item in result.evidence:
+        if (
+            item.get("evidence_kind") == "fresh_replay"
+            and item.get("reference") is not None
+        ):
+            if item.get("bundle_id") not in bundles:
+                raise ValueError("fresh replay has no referenced bundle")
+            replay = load_replay(root / item["reference"], bundles[item["bundle_id"]])
+            bundle = bundles[item["bundle_id"]]
+            if (
+                item.get("comparison") != replay.comparison.model_dump(mode="json")
+                or item.get("new_model_requests") != replay.new_model_requests
+                or item.get("new_known_token_usage") != replay.new_known_token_usage
+                or item.get("new_missing_usage_requests")
+                != replay.new_missing_usage_requests
+                or item.get("execution_source") != "unavailable"
+                or item.get("recorded_execution_source")
+                != bundle.payload.execution_source
+                or item.get("model_identity")
+                != bundle.payload.source_state.model_identity
+                or item.get("clean_run_id") != replay.clean_trace.run_id
+                or item.get("faulted_run_id") != replay.faulted_trace.run_id
+                or item.get("case_id") != bundle.payload.case.case_id
+                or item.get("fixture_version") != bundle.payload.case.fixture_version
+                or item.get("fixture_fingerprint") != bundle.payload.fixture_fingerprint
+            ):
+                raise ValueError("analytics replay disagrees with source record")
     return result
 
 

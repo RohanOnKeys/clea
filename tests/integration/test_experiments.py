@@ -328,3 +328,65 @@ def test_sensitive_response_never_saved(tmp_path, monkeypatch):
     for path in (tmp_path / "run").rglob("*"):
         if path.is_file():
             assert secret.encode() not in path.read_bytes()
+
+
+def test_source_fingerprint_detects_disk_mutation(tmp_path):
+    from experiments.provenance import SourceProvenance, capture_source, validate_source
+
+    root = tmp_path / "source"
+    (root / "src").mkdir(parents=True)
+    (root / "fixtures").mkdir()
+    (root / "src" / "sample.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    snapshot = capture_source(root)
+    validate_source(snapshot, root)
+    bad = snapshot.model_dump()
+    bad["lockfile_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="provenance"):
+        SourceProvenance.model_validate(bad)
+    (root / "src" / "sample.py").write_text("x = 2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="source files"):
+        validate_source(snapshot, root)
+
+
+def test_new_run_from_legacy_config_captures_current_provenance(tmp_path):
+    legacy = config(tmp_path, global_request_budget=1).model_copy(
+        update={"source_provenance": None}
+    )
+    result = run_experiment(legacy, ScriptedModel())
+    assert legacy.source_provenance is None
+    assert result.config.source_provenance is not None
+    assert result.config.source_provenance.lockfile_sha256
+    assert result.status == "partial"
+
+
+def test_mutated_loaded_function_marks_experiment_and_preserves_screening(
+    tmp_path, monkeypatch
+):
+    from experiments import engine
+
+    class Mutating(ScriptedModel):
+        changed = False
+
+        def request(self, messages, timeout_seconds):
+            response = super().request(messages, timeout_seconds)
+            if not self.changed:
+                self.changed = True
+                monkeypatch.setattr(engine, "select_candidate", lambda _: None)
+            return response
+
+    result = run_experiment(config(tmp_path), Mutating())
+    assert result.status == "provenance_compromised"
+    assert result.error_type == "ProvenanceChanged"
+    assert len(result.screening) == 1
+    assert (tmp_path / "run" / "screening" / "S03.json").is_file()
+    assert (tmp_path / "run" / "result.json").is_file()
+    assert result.config.source_provenance.lockfile_sha256
+    assert result.config.source_provenance.loaded_function_bytecode
+    from analytics import build_report
+
+    assert (
+        build_report(result).experiment_overview["source_provenance_status"]
+        == "compromised"
+    )

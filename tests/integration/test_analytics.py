@@ -217,6 +217,108 @@ def test_roundtrip_csv_and_exclusive_output(evidence, tmp_path):
     assert exp_path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "false_approvals",
+        "confirmed_pairs",
+        "matrix_rate",
+        "physical_requests",
+        "matched",
+        "token_usage",
+        "protocol_counts",
+    ],
+)
+def test_inconsistent_analytics_aggregates_are_rejected(evidence, tmp_path, mutation):
+    from pydantic import ValidationError
+
+    from analytics import AnalyticsResult
+
+    report = build_report(load_experiment_artifacts(evidence / "experiment"))
+    data = report.model_dump(mode="json")
+    if mutation == "false_approvals":
+        data["human_impact"]["false_approval"] = 999
+    elif mutation == "confirmed_pairs":
+        data["search_comparison"]["methods"]["random"]["confirmed_pairs"] = 999
+    elif mutation == "matrix_rate":
+        next(c for c in data["fragility_matrix"] if c["valid"])["error_rate"] = 0.9
+    elif mutation == "physical_requests":
+        data["execution_accounting"]["physical_model_requests"] += 1
+        data["experiment_overview"]["physical_model_requests"] += 1
+    elif mutation == "matched":
+        data["search_comparison"]["matched_counts"]["both"] = 999
+    elif mutation == "protocol_counts":
+        data["search_comparison"]["methods"]["random"]["completed_protocols"] = 999
+        data["search_comparison"]["methods"]["genetic"]["completed_protocols"] = -997
+    else:
+        data["execution_accounting"]["known_token_usage"] = {"input_tokens": 999}
+        data["experiment_overview"]["known_token_usage"] = {"input_tokens": 999}
+    with pytest.raises(ValidationError):
+        AnalyticsResult.model_validate(data)
+    path = tmp_path / f"{mutation}.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_analytics(path)
+
+
+def test_reduction_and_mitigation_nested_totals_are_validated(evidence):
+    import copy
+
+    from pydantic import ValidationError
+
+    from analytics import AnalyticsResult
+
+    report = build_report(
+        load_experiment_artifacts(evidence / "experiment"),
+        reductions=[load_reduction(evidence / "reduction.json")],
+        mitigations=[load_mitigation(evidence / "mitigation.json")],
+    )
+    original = report.model_dump(mode="json")
+    for kind in ("reduction", "mitigation", "reduction_fault", "multi_fault"):
+        data = copy.deepcopy(original)
+        if kind == "reduction":
+            data["reductions"][0]["reduction_percentage"] = 99
+        elif kind == "mitigation":
+            data["mitigations"][0]["counts"]["guarded"]["wrong"] = 999
+        elif kind == "reduction_fault":
+            data["reductions"][0]["best_schedule"]["faults"][0]["parameters"][
+                "replacement_version"
+            ] = "v99"
+        else:
+            data["multi_fault"][0]["faults"][0]["field"] = "/altered"
+        with pytest.raises(ValidationError):
+            AnalyticsResult.model_validate(data)
+
+
+def test_referenced_source_rejects_coherent_but_false_accounting(evidence):
+    report = build_report(
+        load_experiment_artifacts(evidence / "experiment"),
+        references={"experiment": "experiment"},
+    )
+    data = report.model_dump(mode="json")
+    data["execution_accounting"]["elapsed_ms"] += 1
+    data["experiment_overview"]["elapsed_ms"] += 1
+    path = evidence / "tampered-analytics.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="experiment"):
+        load_analytics(path)
+
+
+def test_referenced_bundle_rejects_falsified_execution_source(evidence):
+    bundle = load_bundle(evidence / "bundles" / "guarded-001.json")
+    report = build_report(
+        load_experiment_artifacts(evidence / "experiment"),
+        bundles=[bundle],
+        references={"experiment": "experiment", "bundle:0": "bundles/guarded-001.json"},
+    )
+    data = report.model_dump(mode="json")
+    data["evidence"][0]["execution_source"] = "live"
+    path = evidence / "wrong-source-analytics.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="playback"):
+        load_analytics(path)
+
+
 def test_offline_cli_without_credentials(evidence, tmp_path, monkeypatch):
     import subprocess
     import sys
@@ -332,6 +434,7 @@ def test_false_approval_is_separate_from_false_rejection(evidence, tmp_path):
         screening_repeats=1,
     )
     exp.screening = []
+    exp.accounting = {}
     exp.searches = [
         SearchRecord(
             case_id="S06",
@@ -396,6 +499,7 @@ def test_technical_fault_is_not_counted_as_decision_error(evidence, tmp_path):
     )
     exp = load_experiment_artifacts(evidence / "experiment").model_copy(deep=True)
     exp.screening = []
+    exp.accounting = {}
     exp.searches = [
         SearchRecord(
             case_id="S03",

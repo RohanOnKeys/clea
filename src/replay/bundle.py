@@ -3,13 +3,22 @@ import json
 import os
 import re
 import subprocess
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    PrivateAttr,
+    model_serializer,
+    model_validator,
+)
 
 from contracts import Case, Decision, ExecutionTrace
 from faults import PolicyContext, apply_fault, load_policy_context
@@ -448,9 +457,9 @@ def _validate_deliveries(
         raise ValueError("fault audit contains invalid checkpoint references")
 
 
-def _canonical(payload: EvidencePayload) -> bytes:
+def _canonical_data(payload: dict) -> bytes:
     return json.dumps(
-        payload.model_dump(mode="json"),
+        payload,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -458,18 +467,68 @@ def _canonical(payload: EvidencePayload) -> bytes:
     ).encode("utf-8")
 
 
+def _canonical(payload: EvidencePayload) -> bytes:
+    return _canonical_data(payload.model_dump(mode="json"))
+
+
 class EvidenceBundle(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", revalidate_instances="always")
     payload: EvidencePayload
     sha256: str
+    _original_payload: dict | None = PrivateAttr(default=None)
 
-    @model_validator(mode="after")
-    def integrity(self):
+    def _serialized_payload(self):
+        normalized = self.payload.model_dump(mode="json")
+        if self._original_payload is not None:
+            original = EvidencePayload.model_validate(self._original_payload)
+            if original.model_dump(mode="json") == normalized:
+                return deepcopy(self._original_payload)
+        return normalized
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def preserve_original_payload(cls, value, handler):
+        if isinstance(value, cls):
+            original = value._serialized_payload()
+        elif isinstance(value, dict):
+            original = value.get("payload")
+            if isinstance(original, EvidencePayload):
+                original = original.model_dump(mode="json")
+        else:
+            original = None
+        result = handler(value)
+        result._original_payload = deepcopy(original)
+        return result
+
+    @model_serializer(mode="wrap")
+    def serialize_original_payload(self, handler):
+        data = handler(self)
+        data["payload"] = self._serialized_payload()
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def integrity_before_normalization(cls, value):
+        if isinstance(value, cls):
+            payload, digest = value._serialized_payload(), value.sha256
+        elif isinstance(value, dict):
+            payload, digest = value.get("payload"), value.get("sha256")
+            if isinstance(payload, EvidencePayload):
+                payload = payload.model_dump(mode="json")
+        else:
+            raise TypeError("invalid evidence bundle")
         if (
-            not re.fullmatch(r"[0-9a-f]{64}", self.sha256)
-            or hashlib.sha256(_canonical(self.payload)).hexdigest() != self.sha256
+            not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(payload, dict)
+            or hashlib.sha256(_canonical_data(payload)).hexdigest() != digest
         ):
             raise ValueError("evidence integrity check failed")
+        return value
+
+    @model_validator(mode="after")
+    def validate_sensitive_content(self):
+        EvidencePayload.model_validate_json(self.payload.model_dump_json())
         _check_sensitive(self.payload.model_dump(mode="json"))
         return self
 

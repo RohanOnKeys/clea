@@ -5,7 +5,13 @@ from typing import Literal, Protocol
 
 import openai
 from openai import OpenAI
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 
 from contracts import Decision
 

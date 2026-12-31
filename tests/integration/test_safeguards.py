@@ -273,6 +273,33 @@ def test_income_corruption_is_not_detected_by_version_guard(tmp_path, inputs):
     )
 
 
+def test_identically_stale_indexes_remain_visible_as_wrong(tmp_path, inputs):
+    from analytics import summarize_mitigation
+
+    case, evaluation = inputs
+    schedule = FaultSchedule(faults=[fault("first"), fault("fresh", call=2)])
+    result = evaluate_mitigation(
+        case,
+        evaluation,
+        schedule,
+        ScriptedModel(),
+        tmp_path / "repeated.sqlite",
+        global_request_budget=200,
+    )
+    assert len(result.guarded.trials) == 3
+    for trial in result.guarded.trials:
+        assert all(item.applied for item in trial.fault_statuses)
+        assert trial.faulted.outcome.guard_action == "no_inconsistency"
+        assert (
+            verify_trace(trial.faulted, evaluation).classification
+            == Classification.INCORRECT
+        )
+    summary = summarize_mitigation(result)
+    assert summary["counts"]["guarded"]["wrong"] == 3
+    assert summary["comparable_pairs"] == 0
+    assert summary["before_wrong_rate"] is None
+
+
 def test_recovery_usage_and_retry_accounting(tmp_path, inputs):
     class UsageModel(ScriptedModel):
         failed = False
