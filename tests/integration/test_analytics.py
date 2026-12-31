@@ -524,3 +524,23 @@ def test_technical_fault_is_not_counted_as_decision_error(evidence, tmp_path):
         cell.error_rate,
     ) == ("attempted_invalid", 1, 0, 1, None)
     assert report.human_impact["technical_failure"] == 1
+
+
+def test_dashboard_recorded_views(evidence, tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    report = build_report(
+        load_experiment_artifacts(evidence / "experiment"),
+        reductions=[load_reduction(evidence / "reduction.json")],
+        mitigations=[load_mitigation(evidence / "mitigation.json")],
+    )
+    save_analytics(report, tmp_path / "analytics.json")
+    shutil.copytree(evidence / "bundles", tmp_path / "mitigation/bundles")
+    app = AppTest.from_string(
+        "from pathlib import Path\nfrom dashboard.app import main\n"
+        f"main(Path({str(tmp_path)!r}))"
+    ).run(timeout=30)
+    for view in app.radio[0].options[1:]:
+        app.radio[0].set_value(view).run(timeout=30)
+        assert not app.exception and not app.error, view
+        assert app.table or app.dataframe or app.selectbox, view
