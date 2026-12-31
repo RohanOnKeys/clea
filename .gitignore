@@ -17,5 +17,3 @@ traces/
 *.sqlite3-*
 *.db
 *.db-*
-
-/AGENTS.md
