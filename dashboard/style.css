@@ -1,0 +1,27 @@
+<style>
+[data-testid="stAppViewContainer"] {
+  --clea-accent: #237a6d;
+  background: linear-gradient(135deg, rgba(42,145,121,.07), transparent 42%);
+}
+[data-testid="stMainBlockContainer"] {max-width: 72rem; padding-top: 3.4rem}
+[data-testid="stSidebar"] {border-right: 1px solid rgba(93,133,122,.3)}
+[data-testid="stSidebar"] h1 {letter-spacing: .13em; font-size: 1.75rem}
+[data-testid="stSidebar"] [role="radiogroup"] {gap: .35rem}
+[data-testid="stSidebar"] [role="radiogroup"] label {
+  padding: .48rem .75rem; border-radius: .5rem;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+  background: rgba(51,158,132,.15); box-shadow: inset 3px 0 #30927d;
+}
+[data-testid="stMetric"] {
+  height: 100%; padding: 1rem 1.2rem; border: 1px solid rgba(93,133,122,.32);
+  border-top: 3px solid #30927d; border-radius: .75rem;
+  background: rgba(93,133,122,.05);
+}
+[data-testid="stMetricValue"] {font-variant-numeric: tabular-nums; letter-spacing: -.04em}
+[data-testid="stMain"] h1 {font-family: Georgia, serif; letter-spacing: -.045em; font-weight: 500}
+[data-testid="stMain"] h2, [data-testid="stMain"] h3 {letter-spacing: -.025em}
+@media (max-width: 640px) {
+  [data-testid="stMainBlockContainer"] {padding: 3.5rem 1rem 2rem}
+}
+</style>
